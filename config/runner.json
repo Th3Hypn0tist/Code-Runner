@@ -1,0 +1,17 @@
+{
+  "model": "gpt-oss:20b",
+  "ollama": "http://127.0.0.1:11434",
+  "mcp": "http://127.0.0.1:9999/mcp",
+  "system": "prompts/system.md",
+  "task": "prompts/task.md",
+  "state": "sessions/runner_state.json",
+  "log": "sessions/runner_debug.jsonl",
+  "rounds": 200,
+  "timeout": 900,
+  "max_result": 48000,
+  "max_repeat": 3,
+  "max_errors": 8,
+  "context_guard_fraction": 0.8,
+  "auto_compact": false,
+  "options": {}
+}
