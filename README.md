@@ -77,4 +77,41 @@ uses exact handover CAS. It never replays a saved mutation. Unexpected
 file or handover contents stop execution and retain the journal for
 operator review. Journals and logs contain full file contents.
 
-The TUI and end-to-end live model testing are still in development.
+### 2.0 terminal panel – first live test
+
+From the repository root, after updating and starting both MCP services:
+
+```bash
+python3 tui.py
+```
+
+- F3 / 1: create a task, enter the title, edit the multiline task (Ctrl-G saves,
+  Ctrl-X cancels), optionally configure related instruction symbols.
+- F2 / 1: connect to symbolic memory; create or edit operator instructions
+  using the scrollable editor. Session-owned task/handover symbols are not
+  writable in the generic memory manager.
+- F1 / 1: start a new task. F1 / 3 asks for a cooperative pause; F1 / 2 resumes.
+- F4 shows inference metrics and streamed local-model thinking. F5 shows recent
+  tool results; F6 lists verified changes; F7 hardware; F8 model/context/think
+  settings; F9 runner output. The debug log is stored in each session folder.
+- Q requests a pause if the subprocess is running. Wait for it to stop and
+  press Q again to quit.
+
+Each task gets a unique local configuration and symbolic memory session.
+The TUI starts the runner as an operator-controlled subprocess, not a tool
+available to the bot. Context budgeting uses a byte-based estimate rather
+than an exact tokenizer. A blocked or complete handover will not resume
+automatically; it requires operator review.
+
+Tests:
+
+```bash
+python3 -m unittest discover -s tests -v
+python3 tests/integration_smoke.py --fs /path/to/FS-MCP/fs_mcp.py --sm /path/to/SymbolicMemoryMCP/server.py
+```
+
+The HTTP smoke test creates disposable temporary directories, uses real FS
+and SM HTTP services on temporary loopback ports and scripted Ollama NDJSON.
+It exercises create-only, SIGTERM during a cycle, recovery, resume and CAS
+edit. It does not evaluate a real model or exercise the interactive curses UI.
+
