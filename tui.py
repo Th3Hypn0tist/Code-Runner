@@ -191,11 +191,11 @@ def main():
             elif page==3:
                 entries=sessions.entries()
                 sessions.index=min(sessions.index,max(0,len(entries)-1))
-                data=["1 New task   2 Select highlighted task   3 Configure related symbols (draft only)",""]
+                data=["1 New task   2 Select highlighted task   3 Related symbols (draft only)   4 Required files",""]
                 for i,path in enumerate(entries):
                     label=load_json(path).get("title",path.parent.name)
                     data.append(("> " if i==sessions.index else "  ")+label+(" [selected]" if path==sessions.current else ""))
-                data.extend(["","Related symbols:",*cfg.get("related_symbols",[])])
+                data.extend(["","Related symbols:",*cfg.get("related_symbols",[]),"Required files:",*cfg.get("required_files",[])])
             elif page==4:
                 keys=("model","sampling_parameters","prompt_tokens","generated_tokens","context_usage","generation_tok_s","inference_tok_s","end_to_end_tok_s","ttft")
                 data=[f"{k}: {val(metrics.get(k))}" for k in keys]
@@ -251,6 +251,10 @@ def main():
                     if (sessions.current.parent/"events.json").exists(): raise RuntimeError("Related symbols are fixed after start")
                     related=[x.strip() for x in prompt(screen,"Related symbols, comma separated:").split(",") if x.strip()]
                     sessions.setting("related_symbols",related)
+                elif page==3 and k==ord("4"):
+                    if not sessions.current: raise RuntimeError("Select a task first")
+                    files=[x.strip() for x in prompt(screen,"Required output files, relative paths, comma separated:").split(",") if x.strip()]
+                    sessions.setting("required_files",files)
                 elif page==3 and k==curses.KEY_UP: sessions.index=max(0,sessions.index-1)
                 elif page==3 and k==curses.KEY_DOWN:
                     sessions.index=min(max(0,len(sessions.entries())-1),sessions.index+1)
