@@ -207,13 +207,11 @@ class Engine:
             if not resume: raise RuntimeError("Pending cycle exists; use --resume")
             self.recover()
         if not resume:
-            page=self.r.memory_call("memory_list",{"symbol":self.root,"recursive":True,"offset":0,"limit":1})
-            if page.get("entries") or page.get("next_offset") is not None:
-                raise RuntimeError("Session already exists; use resume")
-            self.memory.create(self.task,self.r.task)
-            self.memory.create(self.address,json.dumps(initial(self.task)))
-        if self.memory.read(self.task)!=self.r.task and not resume:
-            raise RuntimeError("Session task mismatch")
+            initial_text=json.dumps(initial(self.task))
+            self.r.memory_call("memory_create_session",{"symbol":self.root,"task":self.r.task,"handover":initial_text})
+            if self.memory.read(self.task)!=self.r.task or self.memory.read(self.address)!=initial_text:
+                raise RuntimeError("Session creation verification failed")
+        self.memory.read(self.task)  # Require both exact-address session members on resume.
         for _ in range(self.cfg["rounds"]):
             original=self.memory.read(self.address)
             state=validate(json.loads(original),self.task)
