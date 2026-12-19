@@ -3,6 +3,7 @@ import argparse
 import signal
 from ollama_fs_runner import Runner, configuration
 from core.engine import Engine
+from core.events import Events
 
 def main():
     p=argparse.ArgumentParser()
@@ -15,6 +16,15 @@ def main():
     cfg=configuration(a)
     if not cfg.get("memory_symbol") or not cfg.get("memory_mcp"):
         p.error("Configure memory_symbol and memory_mcp")
+    events=Events(cfg)
+    events.emit(current_action="MCP preflight")
+    try:
+        run(cfg,a.resume,events)
+    except Exception as exc:
+        events.emit(task_status="error",current_action=str(exc))
+        raise
+
+def run(cfg,resume,events):
     r=Runner(cfg)
     for endpoint in (cfg["mcp"],cfg["memory_mcp"]):
         r.rpc("initialize",{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"CodeRunner","version":"2.0.0"}},endpoint=endpoint)
@@ -28,11 +38,14 @@ def main():
             for t in available:
                 if t["name"] in ("list_files","read_file","search_files","edit_file","write_file"):
                     r.tools.append({"type":"function","function":{"name":t["name"],"description":"Create a new UTF-8 file; existing files are never overwritten." if t["name"]=="write_file" else t["description"],"parameters":t["inputSchema"]}})
-    engine=Engine(r)
+    engine=Engine(r,events)
     def pause(signum,frame):
         engine.request_pause()
     signal.signal(signal.SIGINT,pause)
     signal.signal(signal.SIGTERM,pause)
-    print(engine.run(a.resume))
+    state=engine.run(resume)
+    status="paused" if engine.paused else ("round_limit" if state["status"]=="running" else state["status"])
+    events.emit(task_status=status,current_action="stopped")
+    print(state,flush=True)
     if engine.paused: print("PAUSED: resume with --resume",flush=True)
 if __name__=="__main__": main()
