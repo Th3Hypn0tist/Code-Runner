@@ -54,6 +54,31 @@ class Engine:
         self.legacy_journal=Path(self.cfg["state"]).with_suffix(".pending.json")
         self.paused=False
 
+    def required_files(self):
+        paths=self.cfg.get("required_files",[])
+        if not isinstance(paths,list) or len(paths)>64:
+            raise ValueError("required_files must be a list of at most 64 relative paths")
+        for path in paths:
+            if not isinstance(path,str) or any(not p or p in (".","..",".git") or p.startswith(".fs-mcp-") or chr(0) in p for p in path.split("/")):
+                raise ValueError("Invalid required file path")
+        return list(dict.fromkeys(paths))
+
+    def guard_completion(self,state):
+        """A model's completion claim is insufficient to pass objective checks."""
+        if state["status"]!="complete": return False
+        problems=[]
+        if state["pending"]: problems.append("Unfinished pending items")
+        if state["blockers"]: problems.append("Unresolved blockers")
+        for path in self.required_files():
+            actual=self.read_full(path,allow_missing=True)
+            if actual is None or not actual.strip():
+                problems.append("Required output missing or empty: "+path)
+        if not problems: return False
+        state["status"]="running"
+        state["next_action"]="Completion rejected: "+"; ".join(problems)+". Resolve and verify before reporting complete."
+        self.r.trace("completion_rejected",{"problems":problems})
+        return True
+
     def request_pause(self):
         self.paused=True
 
@@ -145,7 +170,7 @@ class Engine:
                    "Return exactly one JSON object conforming to the output schema. "
                    "No markdown, commentary, reasoning or TASK_COMPLETE/TASK_BLOCKED markers. "
                    "Preserve important prior findings and constraints; report only observed results. "
-                   "Set status running unless the work is actually complete or genuinely blocked."},
+                   "Set status running unless the work is actually complete or genuinely blocked. Never mark complete while pending or blockers contain items; empty both only when resolved."},
                   {"role":"user","content":json.dumps(payload,ensure_ascii=False)}]
         error=None
         for attempt in range(3):
@@ -350,6 +375,7 @@ class Engine:
             return self.run_locked(resume)
 
     def run_locked(self,resume):
+        self.required_files()  # Validate the operator contract before touching the session.
         if self.legacy_journal.exists():
             raise RuntimeError("Legacy pending journal requires manual reconciliation")
         if self.journal.exists():
@@ -370,6 +396,17 @@ class Engine:
         for _ in range(self.cfg["rounds"]):
             original=self.memory.read(self.address)
             state=validate(json.loads(original),self.task)
+            if not self.paused and resume and self.guard_completion(state):
+                # Correct a previously committed premature completion with a journaled CAS.
+                revision=state["revision"]
+                state["revision"]+=1
+                target=json.dumps(validate(state,self.task),ensure_ascii=False)
+                journal={"version":1,"identity":self.identity,"original":original,
+                         "revision":revision,"calls":[],"results":[],"target":target}
+                self.save_journal(journal)
+                self.memory.replace(self.address,original,target)
+                self.clear_journal()
+                original=target
             self.events.handover(state,len(original.encode()))
             if state["status"]!="running" or self.paused: return state
             instructions=self.r.instruction_context()
@@ -381,7 +418,7 @@ class Engine:
                 if len(json.dumps(related,ensure_ascii=False).encode())>self.cfg["max_result"]:
                     raise ValueError("Related symbols exceed context budget")
             messages=[{"role":"system","content":self.r.system+"\n"+instructions},
-                      {"role":"user","content":json.dumps({"task":self.memory.read(self.task),"handover":state,"related":related},ensure_ascii=False)}]
+                      {"role":"user","content":json.dumps({"task":self.memory.read(self.task),"handover":state,"related":related,"required_files":self.required_files()},ensure_ascii=False)}]
             msg=self.infer(messages,[t for t in self.r.tools if t["function"]["name"] in ("list_files","read_file","search_files","edit_file","write_file","create_directory")])
             if self.paused: return state
             calls=msg.get("tool_calls") or []
@@ -429,7 +466,7 @@ class Engine:
             if self.paused: return self.recover()
             try:
                 candidate=self.semantic_checkpoint(state,
-                    {"task":self.memory.read(self.task),"instructions":instructions,"related":related},
+                    {"task":self.memory.read(self.task),"instructions":instructions,"related":related,"required_files":self.required_files()},
                     results,msg.get("content",""))
                 if candidate is None or self.paused: return self.recover()
                 state=candidate
@@ -445,6 +482,7 @@ class Engine:
                 state["blockers"].append("Repeated tool failures; operator review required")
             state["last_results"]=results
             state["modified_files"]=sorted(set(state.get("modified_files",[])) | {m["path"] for m in journal.get("mutations",[]) if m["status"]=="verified"})
+            self.guard_completion(state)
             self.r.trace("cycle_journal",journal)
             validate(state,self.task)
             current=validate(json.loads(self.memory.read(self.address)),self.task)
