@@ -73,8 +73,9 @@ class RunnerTests(unittest.TestCase):
         call2={'id':'bb','function':{'name':'list_files','arguments':{'path':'.'}}}
         self.assertEqual(mod.Runner.signature(call1),mod.Runner.signature(call2))
         runner=mod.Runner(self.cfg)
+        runner.schemas={"list_files":{}}
         received=[]
-        def rpc(method, params=None, notify=False):
+        def rpc(method, params=None, notify=False, endpoint=None):
             received.append(params)
             return {'content':[{'type':'text','text':'[]'}]}
         runner.rpc=rpc
@@ -91,6 +92,7 @@ class RunnerTests(unittest.TestCase):
 
     def test_write_transport_error_requires_manual_resolution(self):
         runner=mod.Runner(self.cfg)
+        runner.schemas={"write_file":{}}
         runner.pending=[{'function':{'name':'write_file','arguments':{'path':'x','content':'a'}}}]
         def boom(*args, **kwargs):
             raise ConnectionResetError('connection lost')
