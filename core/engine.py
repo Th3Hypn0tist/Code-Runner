@@ -42,7 +42,7 @@ class Engine:
         if not sep or not match:
             raise ValueError("Unrecognized file response")
         total,start,end=map(int,match.groups())
-        if start!=1 or end!=total:
+        if (start,end)!=( (1,total) if total else (0,0) ):
             raise ValueError("Partial read: mutation denied")
         return body
 
@@ -52,23 +52,42 @@ class Engine:
             raise ValueError("Arguments must be an object")
         if name in ("list_files","read_file","search_files"):
             return self.fs(name,args)
-        if name!="edit_file":
-            raise ValueError("Tool denied: only verified edits currently enabled")
-        if set(args)!={"path","old_text","new_text"} or not all(isinstance(v,str) for v in args.values()):
-            raise ValueError("Invalid edit arguments")
-        path,old,new=args["path"],args["old_text"],args["new_text"]
-        before=self.read_full(path)
-        if not old or before.count(old)!=1:
-            raise ValueError("Edit must match exactly once")
-        after=before.replace(old,new,1)
-        check(path,before,after)
-        record={"path":path,"before":before,"after":after,"status":"pending"}
+        if name=="write_file":
+            if set(args)!={"path","content"} or not all(isinstance(v,str) for v in args.values()):
+                raise ValueError("Invalid create arguments")
+            path,after=args["path"],args["content"]
+            before=None
+            operation="create_file"
+            payload={"path":path,"content":after}
+        elif name=="edit_file":
+            if set(args)!={"path","old_text","new_text"} or not all(isinstance(v,str) for v in args.values()):
+                raise ValueError("Invalid edit arguments")
+            path,old,new=args["path"],args["old_text"],args["new_text"]
+            before=self.read_full(path)
+            if not old or before.count(old)!=1:
+                raise ValueError("Edit must match exactly once")
+            after=before.replace(old,new,1)
+            operation="replace_file"
+            payload={"path":path,"content":after,"expected_sha256":hashlib.sha256(before.encode()).hexdigest()}
+        else:
+            raise ValueError("Tool denied")
+        try:
+            check(path,before,after)
+        except SyntaxError as ex:
+            raise ValueError("Invalid Python syntax") from ex
+        record={"operation":operation,"path":path,"before":before,"after":after,"status":"pending"}
         journal.setdefault("mutations",[]).append(record)
         atomic_json(self.journal,journal)
         # From here any failure is uncertain: retain journal and stop.
-        result=self.r.rpc("tools/call",{"name":name,"arguments":args})
+        result=self.r.rpc("tools/call",{"name":operation,"arguments":payload})
         if result.get("isError"):
-            raise RuntimeError("Edit outcome requires reconciliation")
+            detail=result.get("content",[])
+            message=detail[0].get("text","") if len(detail)==1 else ""
+            if message.startswith(("CONFLICT:","ALREADY_EXISTS:","INVALID_ARGUMENT:","NOT_FOUND:","PERMISSION_DENIED:")):
+                record["status"]="rejected"
+                atomic_json(self.journal,journal)
+                raise ValueError(message)
+            raise RuntimeError("Mutation outcome requires reconciliation")
         try:
             actual=self.read_full(path)
         except Exception as ex:
@@ -86,10 +105,11 @@ class Engine:
             page=self.r.memory_call("memory_list",{"symbol":self.root,"recursive":True,"offset":0,"limit":1})
             if page.get("entries") or page.get("next_offset") is not None:
                 raise RuntimeError("Session already exists; use resume")
-            self.memory.write(self.task,self.r.task)
-            self.memory.write(self.address,json.dumps(initial(self.task)))
+            self.memory.create(self.task,self.r.task)
+            self.memory.create(self.address,json.dumps(initial(self.task)))
         for _ in range(self.cfg["rounds"]):
-            state=validate(json.loads(self.memory.read(self.address)),self.task)
+            original=self.memory.read(self.address)
+            state=validate(json.loads(original),self.task)
             if state["status"]!="running": return state
             instructions=self.r.instruction_context()
             related={}
@@ -101,7 +121,7 @@ class Engine:
                     raise ValueError("Related symbols exceed context budget")
             messages=[{"role":"system","content":self.r.system+"\n"+instructions},
                       {"role":"user","content":json.dumps({"task":self.memory.read(self.task),"handover":state,"related":related},ensure_ascii=False)}]
-            msg=self.infer(messages,[t for t in self.r.tools if t["function"]["name"] in ("list_files","read_file","search_files","edit_file")])
+            msg=self.infer(messages,[t for t in self.r.tools if t["function"]["name"] in ("list_files","read_file","search_files","edit_file","write_file")])
             calls=msg.get("tool_calls") or []
             journal={"revision":state["revision"],"calls":calls,"results":[]}
             atomic_json(self.journal,journal)
@@ -128,7 +148,7 @@ class Engine:
             current=validate(json.loads(self.memory.read(self.address)),self.task)
             if current["revision"]!=state["revision"]-1:
                 raise RuntimeError("Concurrent handover revision change")
-            self.memory.write(self.address,json.dumps(state,ensure_ascii=False))
+            self.memory.replace(self.address,original,json.dumps(state,ensure_ascii=False))
             self.journal.unlink()
             print("CYCLE",state["revision"],state["status"],flush=True)
         return state
