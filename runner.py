@@ -21,7 +21,7 @@ def main():
         r.rpc("notifications/initialized",notify=True,endpoint=endpoint)
         available=r.rpc("tools/list",endpoint=endpoint)["tools"]
         required=({"list_files","read_file","search_files","edit_file","write_file","create_file","replace_file"}
-                  if endpoint==cfg["mcp"] else {"memory_list","memory_read","memory_create","memory_replace"})
+                  if endpoint==cfg["mcp"] else {"memory_list","memory_read","memory_create_session","memory_replace"})
         missing=required-{t["name"] for t in available}
         if missing: raise RuntimeError("Missing MCP capabilities: "+", ".join(sorted(missing)))
         if endpoint==cfg["mcp"]:
