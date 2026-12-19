@@ -120,6 +120,49 @@ class EngineTests(unittest.TestCase):
                 self.engine.semantic_checkpoint(state,{},[],"")
         self.assertEqual(infer.call_count,3)
         self.assertEqual(self.r.calls,[])
+    def test_pending_blocks_completion(self):
+        state=initial(self.engine.task)
+        state.update(status="complete",pending=["Create ARCHITECTURE.md"])
+        self.assertTrue(self.engine.guard_completion(state))
+        self.assertEqual(state["status"],"running")
+    def test_required_output_missing_or_empty(self):
+        self.r.cfg["required_files"]=["ARCHITECTURE.md"]
+        for content in (None,"","  "):
+            if content is not None: self.r.files["ARCHITECTURE.md"]=content
+            state=initial(self.engine.task)
+            state["status"]="complete"
+            self.assertTrue(self.engine.guard_completion(state))
+            self.assertIn("ARCHITECTURE.md",state["next_action"])
+        self.r.files["ARCHITECTURE.md"]="# Architecture"
+        state=initial(self.engine.task)
+        state["status"]="complete"
+        self.assertFalse(self.engine.guard_completion(state))
+    def test_resume_reopens_inconsistent_completed_session(self):
+        from unittest.mock import Mock
+        state=initial(self.engine.task)
+        state.update(status="complete",pending=["Create ARCHITECTURE.md"])
+        checkpoint=[json.dumps(state)]
+        memory=Mock()
+        memory.read.side_effect=lambda symbol: "Task" if symbol==self.engine.task else checkpoint[0]
+        def cas(symbol,before,after):
+            self.assertEqual(before,checkpoint[0])
+            checkpoint[0]=after
+        memory.replace.side_effect=cas
+        self.engine.memory=memory
+        self.r.cfg.update(rounds=1,max_result=48000)
+        self.r.system="System"
+        self.r.instruction_context=lambda: ""
+        self.r.instruction_roots=[]
+        self.r.tools=[]
+        def stop(*args):
+            self.engine.request_pause()
+            return {}
+        self.engine.infer=stop
+        result=self.engine.run(resume=True)
+        self.assertEqual(result["status"],"running")
+        self.assertEqual(result["revision"],1)
+        self.assertEqual(memory.replace.call_count,1)
+        self.assertFalse(self.engine.journal.exists())
     def test_subprocess_failure_status(self):
         with patch("tui.Path.resolve",return_value=self.root):
             sessions=Sessions({"model":"mock"},"memory")
