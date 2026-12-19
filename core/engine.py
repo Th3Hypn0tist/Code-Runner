@@ -4,6 +4,9 @@ from pathlib import Path
 from ollama_fs_runner import atomic_json, request_json
 from core.handover import initial, validate
 from core.memory import Memory
+from core.validation import check
+import re
+import hashlib
 
 class Engine:
     def __init__(self, transport):
@@ -23,6 +26,60 @@ class Engine:
         result=request_json(self.cfg["ollama"].rstrip("/")+"/api/chat",payload,self.cfg["timeout"])
         self.r.trace("inference_response",result)
         return result["message"]
+    def fs(self,name,args):
+        result=self.r.rpc("tools/call",{"name":name,"arguments":args})
+        if result.get("isError"):
+            raise ValueError(str(result.get("content")))
+        return result
+
+    def read_full(self,path):
+        result=self.fs("read_file",{"path":path})
+        parts=result.get("content",[])
+        if len(parts)!=1 or parts[0].get("type")!="text":
+            raise ValueError("Unexpected read response")
+        header,sep,body=parts[0]["text"].partition("\n\n")
+        match=re.search(r"Total lines: (\d+)\nReturned lines: (\d+)-(\d+)",header)
+        if not sep or not match:
+            raise ValueError("Unrecognized file response")
+        total,start,end=map(int,match.groups())
+        if start!=1 or end!=total:
+            raise ValueError("Partial read: mutation denied")
+        return body
+
+    def execute(self,fn,journal):
+        name,args=fn.get("name"),fn.get("arguments")
+        if not isinstance(args,dict):
+            raise ValueError("Arguments must be an object")
+        if name in ("list_files","read_file","search_files"):
+            return self.fs(name,args)
+        if name!="edit_file":
+            raise ValueError("Tool denied: only verified edits currently enabled")
+        if set(args)!={"path","old_text","new_text"} or not all(isinstance(v,str) for v in args.values()):
+            raise ValueError("Invalid edit arguments")
+        path,old,new=args["path"],args["old_text"],args["new_text"]
+        before=self.read_full(path)
+        if not old or before.count(old)!=1:
+            raise ValueError("Edit must match exactly once")
+        after=before.replace(old,new,1)
+        check(path,before,after)
+        record={"path":path,"before":before,"after":after,"status":"pending"}
+        journal.setdefault("mutations",[]).append(record)
+        atomic_json(self.journal,journal)
+        # From here any failure is uncertain: retain journal and stop.
+        result=self.r.rpc("tools/call",{"name":name,"arguments":args})
+        if result.get("isError"):
+            raise RuntimeError("Edit outcome requires reconciliation")
+        try:
+            actual=self.read_full(path)
+        except Exception as ex:
+            raise RuntimeError("Cannot verify edit") from ex
+        if actual!=after:
+            raise RuntimeError("Edit verification mismatch")
+        record["status"]="verified"
+        record["sha256"]=hashlib.sha256(actual.encode()).hexdigest()
+        atomic_json(self.journal,journal)
+        return result
+
     def run(self,resume=False):
         if self.journal.exists(): raise RuntimeError("Pending cycle requires human reconciliation")
         if not resume:
@@ -34,21 +91,29 @@ class Engine:
             instructions=self.r.instruction_context()
             messages=[{"role":"system","content":self.r.system+"\n"+instructions},
                       {"role":"user","content":json.dumps({"task":self.memory.read(self.task),"handover":state},ensure_ascii=False)}]
-            msg=self.infer(messages,[t for t in self.r.tools if t["function"]["name"] in ("list_files","read_file","search_files")])
+            msg=self.infer(messages,[t for t in self.r.tools if t["function"]["name"] in ("list_files","read_file","search_files","edit_file")])
             calls=msg.get("tool_calls") or []
-            atomic_json(self.journal,{"revision":state["revision"],"calls":calls})
+            journal={"revision":state["revision"],"calls":calls,"results":[]}
+            atomic_json(self.journal,journal)
             results=[]
             for call in calls:
                 fn=call["function"]
-                if fn["name"] not in ("list_files","read_file","search_files"): raise ValueError("Tool denied in read-only prototype")
-                result=self.r.rpc("tools/call",{"name":fn["name"],"arguments":fn["arguments"]})
-                results.append({"call":fn,"result":result})
+                try:
+                    result=self.execute(fn,journal)
+                except ValueError as ex:
+                    result={"isError":True,"content":[{"type":"text","text":str(ex)}]}
+                journal["results"].append({"call":fn,"result":result})
+                atomic_json(self.journal,journal)
+                rendered=json.dumps(result,ensure_ascii=False)
+                results.append({"name":fn.get("name"),"result":rendered[:self.cfg["max_result"]//max(1,len(calls))]})
             messages.append({"role":"user","content":json.dumps({"response":msg.get("content",""),"results":results},ensure_ascii=False)})
             messages.append({"role":"user","content":"Return only JSON with summary, next_action and status (running, complete, blocked). Preserve important previous findings."})
             update=json.loads(self.infer(messages)["content"])
             state.update({k:update[k] for k in ("summary","next_action","status")})
             state["revision"]+=1
             state["last_results"]=results
+            state["modified_files"]=sorted(set(state.get("modified_files",[])) | {m["path"] for m in journal.get("mutations",[]) if m["status"]=="verified"})
+            self.r.trace("cycle_journal",journal)
             validate(state,self.task)
             self.memory.write(self.address,json.dumps(state,ensure_ascii=False))
             self.journal.unlink()
