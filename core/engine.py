@@ -9,11 +9,15 @@ import re
 import hashlib
 import os
 import fcntl
+import time
+import urllib.request
+from core.events import NullEvents
 from contextlib import contextmanager
 
 class Engine:
-    def __init__(self, transport):
+    def __init__(self, transport, events=None):
         self.r=transport
+        self.events=events or NullEvents()
         self.cfg=transport.cfg
         self.root=self.cfg["memory_symbol"]
         self.memory=Memory(transport)
@@ -100,16 +104,75 @@ class Engine:
             self.memory.replace(self.address,original,target)
         self.clear_journal()
         self.r.trace("cycle_recovered",{"revision":recovered["revision"],"status":recovered["status"]})
+        self.events.handover(recovered,len(target.encode()))
         return recovered
+    def recover_and_stop(self):
+        self.recover()
+        raise RuntimeError("Invalid semantic response; verified changes checkpointed. Resume to continue.")
+
     def infer(self,messages,tools=None):
-        payload={"model":self.cfg["model"],"messages":messages,"stream":False,
+        payload={"model":self.cfg["model"],"messages":messages,"stream":True,
                  "options":self.cfg["resolved_options"]}
         if "think" in self.cfg: payload["think"]=self.cfg["think"]
         if tools: payload["tools"]=tools
+        else: payload["format"]="json"
+        raw=json.dumps(payload,ensure_ascii=False).encode("utf-8")
+        ctx=self.cfg["resolved_options"]["num_ctx"]
+        # Conservative byte budget; this is not a tokenizer.
+        budget=int(ctx*float(self.cfg.get("context_guard_fraction",0.8))*3)
+        if len(raw)>budget:
+            raise RuntimeError("Estimated context budget exceeded")
         self.r.trace("inference_request",payload)
-        result=request_json(self.cfg["ollama"].rstrip("/")+"/api/chat",payload,self.cfg["timeout"])
-        self.r.trace("inference_response",result)
-        return result["message"]
+        self.events.emit(current_action="inference",prompt_tokens=None,generated_tokens=None,
+                         context_usage=None,generation_tok_s=None,inference_tok_s=None,
+                         end_to_end_tok_s=None,ttft=None,reasoning="")
+        req=urllib.request.Request(self.cfg["ollama"].rstrip("/")+"/api/chat",
+             raw,{"Content-Type":"application/json","Accept":"application/x-ndjson"},method="POST")
+        started=time.monotonic()
+        first=None
+        last_event=0.0
+        message={"role":"assistant","content":"","thinking":"","tool_calls":[]}
+        final=None
+        received=0
+        with urllib.request.urlopen(req,timeout=self.cfg["timeout"]) as response:
+            for line in response:
+                if not line.strip(): continue
+                received+=len(line)
+                if received>16*1024*1024: raise RuntimeError("Inference response size limit exceeded")
+                chunk=json.loads(line)
+                if chunk.get("error"): raise RuntimeError(str(chunk["error"]))
+                part=chunk.get("message",{})
+                if not isinstance(part,dict): raise ValueError("Invalid streamed message")
+                now=time.monotonic()
+                for field in ("content","thinking"):
+                    value=part.get(field,"")
+                    if not isinstance(value,str): raise ValueError("Invalid streamed text")
+                    message[field]+=value
+                    if value and first is None: first=now-started
+                if part.get("tool_calls"):
+                    if not isinstance(part["tool_calls"],list): raise ValueError("Invalid streamed calls")
+                    message["tool_calls"].extend(part["tool_calls"])
+                    if first is None: first=now-started
+                if now-last_event>=0.25:
+                    self.events.emit(ttft=first,reasoning=message["thinking"][-4000:])
+                    last_event=now
+                if chunk.get("done") is True:
+                    final=chunk
+                    break
+        if final is None: raise RuntimeError("Incomplete inference stream")
+        elapsed=time.monotonic()-started
+        def rate(count,duration):
+            return round(count*1e9/duration,2) if isinstance(count,int) and isinstance(duration,int) and duration>0 else None
+        prompt=final.get("prompt_eval_count")
+        generated=final.get("eval_count")
+        self.events.emit(prompt_tokens=prompt,generated_tokens=generated,
+            context_usage=round((prompt+generated)/ctx,4) if isinstance(prompt,int) and isinstance(generated,int) else None,
+            ttft=first,reasoning=message["thinking"][-4000:],
+            generation_tok_s=rate(generated,final.get("eval_duration")),
+            inference_tok_s=rate(generated,final.get("total_duration")),
+            end_to_end_tok_s=round(generated/elapsed,2) if isinstance(generated,int) and elapsed>0 else None)
+        self.r.trace("inference_response",{"message":message,"metrics":{k:v for k,v in final.items() if k!="message"}})
+        return message
     def fs(self,name,args):
         result=self.r.rpc("tools/call",{"name":name,"arguments":args})
         if result.get("isError"):
@@ -138,7 +201,7 @@ class Engine:
 
     def execute(self,fn,journal):
         name,args=fn.get("name"),fn.get("arguments")
-        if not isinstance(args,dict):
+        if not isinstance(name,str) or not isinstance(args,dict):
             raise ValueError("Arguments must be an object")
         if name in ("list_files","read_file","search_files"):
             return self.fs(name,args)
@@ -207,7 +270,9 @@ class Engine:
             if not resume: raise RuntimeError("Pending cycle exists; use --resume")
             self.recover()
         if not resume:
-            initial_text=json.dumps(initial(self.task))
+            seed=initial(self.task)
+            seed["related_symbols"]=self.cfg.get("related_symbols",[])
+            initial_text=json.dumps(validate(seed,self.task))
             self.r.memory_call("memory_create_session",{"symbol":self.root,"task":self.r.task,"handover":initial_text})
             if self.memory.read(self.task)!=self.r.task or self.memory.read(self.address)!=initial_text:
                 raise RuntimeError("Session creation verification failed")
@@ -215,6 +280,7 @@ class Engine:
         for _ in range(self.cfg["rounds"]):
             original=self.memory.read(self.address)
             state=validate(json.loads(original),self.task)
+            self.events.handover(state,len(original.encode()))
             if state["status"]!="running" or self.paused: return state
             instructions=self.r.instruction_context()
             related={}
@@ -230,28 +296,64 @@ class Engine:
             if self.paused: return state
             calls=msg.get("tool_calls") or []
             if not isinstance(calls,list) or len(calls)>64: raise ValueError("Invalid tool calls")
+            signature=hashlib.sha256(json.dumps(calls,sort_keys=True,ensure_ascii=False).encode()).hexdigest()
+            repeat=state.get("repeat_count",0)+1 if calls and state.get("call_signature")==signature else 0
             journal={"version":1,"identity":self.identity,"original":original,"revision":state["revision"],"calls":calls,"results":[]}
+            if repeat>=self.cfg.get("max_repeat",3):
+                state["status"]="blocked"
+                state["blockers"].append("Repeated identical tool-call batch; operator review required")
+                state["revision"]+=1
+                target=json.dumps(validate(state,self.task),ensure_ascii=False)
+                journal["target"]=target
+                self.save_journal(journal)
+                self.memory.replace(self.address,original,target)
+                self.clear_journal()
+                self.events.handover(state,len(target.encode()))
+                return state
             self.save_journal(journal)
             results=[]
             for call in calls:
                 if self.paused: return self.recover()
                 fn=call.get("function",{}) if isinstance(call,dict) else {}
                 if not isinstance(fn,dict): fn={}
+                name=fn.get("name")
+                name=name if isinstance(name,str) else "invalid"
+                args=fn.get("arguments")
+                path=args.get("path") if isinstance(args,dict) else None
+                path=path if isinstance(path,str) else None
+                self.events.emit(current_action=name)
                 try:
                     result=self.execute(fn,journal)
                 except ValueError as ex:
                     result={"isError":True,"content":[{"type":"text","text":str(ex)}]}
+                    self.events.tool(name,path,"rejected")
+                except Exception:
+                    self.events.tool(name,path,"failed")
+                    raise
+                else:
+                    self.events.tool(name,path,"failed" if result.get("isError") else "success")
                 journal["results"].append({"call":fn,"result":result})
                 self.save_journal(journal)
                 rendered=json.dumps(result,ensure_ascii=False)
-                results.append({"name":fn.get("name"),"result":rendered[:self.cfg["max_result"]//max(1,len(calls))]})
+                results.append({"name":name,"result":rendered[:self.cfg["max_result"]//max(1,len(calls))]})
             if self.paused: return self.recover()
             messages.append({"role":"user","content":json.dumps({"response":msg.get("content",""),"results":results},ensure_ascii=False)})
             messages.append({"role":"user","content":"Return only a JSON object with semantic fields: summary, phase, objective, next_action, status (running, complete, blocked), and string arrays constraints, completed, pending, decisions, findings, blockers. Preserve important previous findings. Do not return runner-owned fields."})
-            update=json.loads(self.infer(messages)["content"])
+            reply=self.infer(messages)
             if self.paused: return self.recover()
-            state=merge_semantic(state,update)
+            try:
+                update=json.loads(reply["content"])
+                state=merge_semantic(state,update)
+            except (ValueError,TypeError,KeyError):
+                return self.recover() if self.paused else self.recover_and_stop()
             state["revision"]+=1
+            state["call_signature"]=signature
+            state["repeat_count"]=repeat
+            failures=sum(1 for entry in journal["results"] if entry["result"].get("isError"))
+            state["error_count"]=state.get("error_count",0)+failures if failures else 0
+            if state["error_count"]>=self.cfg.get("max_errors",8):
+                state["status"]="blocked"
+                state["blockers"].append("Repeated tool failures; operator review required")
             state["last_results"]=results
             state["modified_files"]=sorted(set(state.get("modified_files",[])) | {m["path"] for m in journal.get("mutations",[]) if m["status"]=="verified"})
             self.r.trace("cycle_journal",journal)
@@ -263,5 +365,6 @@ class Engine:
             self.save_journal(journal)
             self.memory.replace(self.address,original,journal["target"])
             self.clear_journal()
+            self.events.handover(state,len(journal["target"].encode()))
             print("CYCLE",state["revision"],state["status"],flush=True)
         return state
