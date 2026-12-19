@@ -30,13 +30,13 @@ def run(cfg,resume,events):
         r.rpc("initialize",{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"CodeRunner","version":"2.0.0"}},endpoint=endpoint)
         r.rpc("notifications/initialized",notify=True,endpoint=endpoint)
         available=r.rpc("tools/list",endpoint=endpoint)["tools"]
-        required=({"list_files","read_file","search_files","edit_file","write_file","create_file","replace_file"}
+        required=({"list_files","read_file","search_files","edit_file","write_file","create_directory","create_file","replace_file"}
                   if endpoint==cfg["mcp"] else {"memory_list","memory_read","memory_create_session","memory_replace"})
         missing=required-{t["name"] for t in available}
         if missing: raise RuntimeError("Missing MCP capabilities: "+", ".join(sorted(missing)))
         if endpoint==cfg["mcp"]:
             for t in available:
-                if t["name"] in ("list_files","read_file","search_files","edit_file","write_file"):
+                if t["name"] in ("list_files","read_file","search_files","edit_file","write_file","create_directory"):
                     r.tools.append({"type":"function","function":{"name":t["name"],"description":"Create a new UTF-8 file; existing files are never overwritten." if t["name"]=="write_file" else t["description"],"parameters":t["inputSchema"]}})
     engine=Engine(r,events)
     def pause(signum,frame):
