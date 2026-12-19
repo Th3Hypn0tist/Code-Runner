@@ -16,7 +16,7 @@ import urllib.request
 from collections import Counter
 from pathlib import Path
 
-VERSION = '1.2.0'
+VERSION = '1.2.1'
 ALLOW = frozenset(('list_files', 'read_file', 'write_file', 'edit_file',
                    'search_files', 'create_directory'))
 MEMORY = frozenset(('memory_list','memory_read','memory_write','memory_edit','memory_search'))
@@ -128,6 +128,9 @@ def configuration(arguments):
     unsupported = sorted(set(options) - OPTION_KEYS)
     if unsupported:
         raise ValueError(f'Unknown Ollama option keys: {unsupported}')
+    options.setdefault('num_ctx', 32768)
+    if type(options['num_ctx']) is not int or options['num_ctx'] < 24576:
+        raise ValueError('Minimum context is 24576')
     cfg['resolved_options'] = options
     if 'think' not in cfg and p_think is not None:
         cfg['think'] = p_think
@@ -181,6 +184,7 @@ class Runner:
         self.pending_uncertain = False
         self.stats = Counter()
         self.started_at = time.time()
+        self.result_counts = Counter()
         self.schemas = {}
         self.tools = []
 
@@ -234,6 +238,8 @@ class Runner:
             result=self.rpc('tools/call', {'name':'memory_write','arguments':{'symbol':symbol+':task','text':self.task}},endpoint=self.cfg['memory_mcp'])
             if result.get('isError'):
                 raise RuntimeError('Cannot initialize symbolic task memory')
+        print('MODEL', self.cfg['model'], 'OPTIONS', json_text(self.cfg['resolved_options']), 'THINK', self.cfg.get('think','model default'), flush=True)
+        print('MCP FS', self.cfg['mcp'], 'SM', self.cfg.get('memory_mcp','DISABLED'), 'TOOLS', ', '.join(self.schemas), flush=True)
         self.trace('session_start', {
             'version': VERSION, 'resume': self.resume, 'model': self.cfg['model'],
             'profile': self.cfg.get('profile'), 'options_sent': self.cfg['resolved_options'],
@@ -330,6 +336,13 @@ class Runner:
             self.stats['tool_failed' if failed else 'tool_ok'] += 1
             self.stats['tool_' + name] += 1
             self.errors = self.errors + 1 if failed else 0
+            if not failed and name in ('list_files','read_file','search_files','memory_list','memory_read','memory_search'):
+                signature = hashlib.sha256((name+'\0'+result).encode()).hexdigest()
+                self.result_counts[signature] += 1
+                if self.result_counts[signature] >= 3:
+                    result += '\n[Repeated identical result: use existing evidence and change strategy.]'
+            elif not failed and name in MUTATING:
+                self.result_counts.clear()
             self.messages.append({'role': 'tool', 'tool_name': name, 'content': result})
             print(f'    {"ERROR" if failed else "OK"} {len(result)} chars', flush=True)
             self.pending.pop(0)
@@ -452,7 +465,18 @@ class Runner:
                       f'generated={reply.get("eval_count")} calls={len(calls)}', flush=True)
                 if content:
                     print(content, flush=True)
-                self.messages.append({k: v for k, v in msg.items()
+                ns=reply.get('eval_duration',0)
+                if ns:
+                    print(f'  speed={reply.get("eval_count",0)*1e9/ns:.2f} tok/s | context={reply.get("prompt_eval_count","?")}/{context} | elapsed={time.time()-self.started_at:.1f}s | resets={self.stats["context_resets"]}',flush=True)
+                if calls and any(not isinstance(c, dict) or not isinstance(c.get('function'),dict) or c['function'].get('name') not in self.schemas or not isinstance(c['function'].get('arguments'),dict) for c in calls):
+                    self.stats['invalid_tool_batches'] += 1
+                    self.errors += 1
+                    self.messages.append({'role':'user','content':'Invalid structured tool call. Use only these tool names with object arguments: '+', '.join(self.schemas)})
+                    self.save()
+                    if self.errors >= self.cfg['max_errors']:
+                        raise RuntimeError('Too many invalid tool batches')
+                    continue
+                self.messages.append({k: copy.deepcopy(v) for k, v in msg.items()
                                       if k in ('role', 'content', 'thinking', 'tool_calls')})
                 if calls:
                     sig = json_text([self.signature(c) for c in calls])
@@ -470,7 +494,7 @@ class Runner:
                         self.repeat = 0
                         self.save()
                         continue
-                    self.pending = calls
+                    self.pending = copy.deepcopy(calls)
                     self.save()  # Preserve outstanding calls before executing tools.
                     self.consume_pending()
                 else:
