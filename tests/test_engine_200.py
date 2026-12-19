@@ -5,8 +5,9 @@ import tempfile
 import unittest
 from pathlib import Path
 from unittest.mock import patch
-from core.engine import Engine
+from core.engine import Engine, parse_semantic, SEMANTIC_SCHEMA
 from core.events import Events
+from core.handover import initial
 from tui import Sessions
 
 
@@ -95,6 +96,38 @@ class EngineTests(unittest.TestCase):
         self.assertEqual(self.events.data["generation_tok_s"],10)
         self.assertEqual(self.events.data["inference_tok_s"],5)
         self.assertEqual(json.loads(self.events.path.read_text())["prompt_tokens"],30)
+    def test_semantic_marker(self):
+        self.assertEqual(parse_semantic('{"status":"complete"}\nTASK_COMPLETE')["status"],"complete")
+        with self.assertRaises(ValueError):
+            parse_semantic('{"status":"running"}\nTASK_COMPLETE')
+        with self.assertRaises(ValueError):
+            parse_semantic('{"status":"running"}\n{"status":"complete"}')
+    def test_semantic_retries_without_tools(self):
+        state=initial(self.engine.task)
+        responses=[{"content":'{"status":"running"}\nextra'},{"content":'{"status":"running","summary":"ok"}'}]
+        with patch.object(self.engine,"infer",side_effect=responses) as infer:
+            result=self.engine.semantic_checkpoint(state,{"task":"task"},[],"")
+        self.assertEqual(result["summary"],"ok")
+        self.assertEqual(infer.call_count,2)
+        for args in infer.call_args_list:
+            self.assertEqual(len(args.args),1)
+            self.assertIn("checkpoint summarizer",args.args[0][0]["content"])
+        self.assertEqual(self.r.calls,[])
+    def test_semantic_retries_bounded(self):
+        state=initial(self.engine.task)
+        with patch.object(self.engine,"infer",return_value={"content":"invalid"}) as infer:
+            with self.assertRaisesRegex(ValueError,"three attempts"):
+                self.engine.semantic_checkpoint(state,{},[],"")
+        self.assertEqual(infer.call_count,3)
+        self.assertEqual(self.r.calls,[])
+    def test_subprocess_failure_status(self):
+        with patch("tui.Path.resolve",return_value=self.root):
+            sessions=Sessions({"model":"mock"},"memory")
+        from unittest.mock import Mock
+        sessions.process=Mock()
+        sessions.process.poll.return_value=1
+        self.assertFalse(sessions.active())
+        self.assertIn("exited (1)",sessions.status)
     def test_incomplete_stream_rejected(self):
         body=io.BytesIO(b'{"message":{"content":"unfinished"},"done":false}\n')
         with patch("core.engine.urllib.request.urlopen",return_value=body):
