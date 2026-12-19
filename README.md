@@ -41,3 +41,40 @@ Tests use an in-memory mocked Ollama/MCP transport; production Ollama and FS-MCP
 ## 1.2.0 terminal panel
 
 Run `python3 panel.py` from the repository. New tasks use numbered session directories, a minimum 24576-token configured context, and FS/SM endpoints from the optional MCP-ControlPanel registry. Start both servers first. The runner routes the five memory tools separately and restricts model memory calls to the session symbol subtree. Automatic compaction writes and reads back a model-generated checkpoint before replacing conversation context. Checkpoints may omit information; verify workspace changes. Existing 1.1.0 session hashes are not compatible. Direct CLI configuration supports `memory_mcp`, `memory_symbol`, and `auto_compact` in JSON. No third-party Python dependencies.
+
+
+## 2.0.0 headless development preview
+
+The 2.0 engine uses symbolic handover state instead of a persistent chat
+history. It requires FS-MCP 1.5.0 (create_file, replace_file) and
+SymbolicMemoryMCP 1.2.0 (memory_create_session, memory_replace).
+Restart the corresponding MCP services after updating them.
+
+Use a new, unique `memory_symbol` for a new task. Existing sessions are
+never overwritten during initialization.
+
+```bash
+python3 runner.py --config config/runner.json
+python3 runner.py --config config/runner.json --resume
+```
+
+SIGINT (Ctrl+C) and SIGTERM request cooperative pause. The runner finishes
+the outstanding request, reconciles the cycle if necessary, and exits.
+The next invocation with --resume reads the handover from symbolic memory.
+A second signal also requests pause; it does not forcibly kill the request.
+
+The 2.0 pending journal and local session lock reside in
+`~/.local/state/code-runner/<session-key>/`. The key hashes the configured
+memory endpoint and exact session symbol. Always use the same local account,
+memory endpoint spelling and workspace for a session. The lock prevents
+concurrent runners with the same key on this host, not across hosts or
+different endpoint spellings. Do not edit session memory concurrently.
+Old pending journals next to the configured legacy state file require
+manual reconciliation; do not delete them without reviewing their contents.
+
+Recovery compares the full original and proposed file contents and only
+uses exact handover CAS. It never replays a saved mutation. Unexpected
+file or handover contents stop execution and retain the journal for
+operator review. Journals and logs contain full file contents.
+
+The TUI and end-to-end live model testing are still in development.
