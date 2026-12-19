@@ -1,0 +1,8 @@
+{
+  "model": "gpt-oss:20b",
+  "think": "high",
+  "options": {
+    "num_ctx": 32768,
+    "num_predict": 8192
+  }
+}
