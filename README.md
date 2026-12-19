@@ -37,3 +37,7 @@ python3 -m unittest discover -s tests -v
 ```
 
 Tests use an in-memory mocked Ollama/MCP transport; production Ollama and FS-MCP are not contacted by the tests.
+
+## 1.2.0 terminal panel
+
+Run `python3 panel.py` from the repository. New tasks use numbered session directories, a minimum 24576-token configured context, and FS/SM endpoints from the optional MCP-ControlPanel registry. Start both servers first. The runner routes the five memory tools separately and restricts model memory calls to the session symbol subtree. Automatic compaction writes and reads back a model-generated checkpoint before replacing conversation context. Checkpoints may omit information; verify workspace changes. Existing 1.1.0 session hashes are not compatible. Direct CLI configuration supports `memory_mcp`, `memory_symbol`, and `auto_compact` in JSON. No third-party Python dependencies.
