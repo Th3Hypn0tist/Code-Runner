@@ -16,7 +16,7 @@ import urllib.request
 from collections import Counter
 from pathlib import Path
 
-VERSION = '1.2.1'
+VERSION = '1.2.2'
 ALLOW = frozenset(('list_files', 'read_file', 'write_file', 'edit_file',
                    'search_files', 'create_directory'))
 MEMORY = frozenset(('memory_list','memory_read','memory_write','memory_edit','memory_search'))
@@ -185,6 +185,9 @@ class Runner:
         self.stats = Counter()
         self.started_at = time.time()
         self.result_counts = Counter()
+        self.instruction_roots = ['MCP#:SM:CodeRunner:Instructions','MCP#:SM:CodeRunner:Lessons']
+        if cfg.get('project'):
+            self.instruction_roots.append('MCP#:SM:'+cfg['project']+':Instructions')
         self.schemas = {}
         self.tools = []
 
@@ -208,6 +211,31 @@ class Runner:
         if not isinstance(response, dict) or response.get('id') != self.seq or 'error' in response:
             raise RuntimeError(f'MCP RPC failed: {response}')
         return response['result']
+
+    def memory_call(self, name, args):
+        result = self.rpc('tools/call', {'name':name,'arguments':args}, endpoint=self.cfg['memory_mcp'])
+        if result.get('isError'):
+            raise RuntimeError('Memory operation failed: '+str(result.get('content')))
+        return json.loads(result['content'][0]['text'])
+
+    def instruction_context(self):
+        sections=[]
+        for root in self.instruction_roots:
+            offset=0
+            while True:
+                page=self.memory_call('memory_list',{'symbol':root,'recursive':True,'offset':offset,'limit':100})
+                for entry in page['entries']:
+                    if entry['has_content']:
+                        item=self.memory_call('memory_read',{'symbol':entry['symbol']})
+                        if item['symbol']!=entry['symbol']:
+                            raise RuntimeError('Instruction alias mismatch')
+                        sections.append(item['symbol']+'\n'+item['text'])
+                        if sum(len(x) for x in sections)>self.cfg['max_result']:
+                            raise RuntimeError('Instruction memory exceeds configured limit')
+                offset=page.get('next_offset')
+                if offset is None:
+                    break
+        return '\n\n'.join(sections)
 
     def setup(self):
         self.rpc('initialize', {'protocolVersion': '2025-06-18',
@@ -234,6 +262,8 @@ class Runner:
             raise RuntimeError(f'Session exists: {self.state_path}; use --resume or change state path')
         if not self.resume and self.cfg.get('memory_symbol'):
             symbol=self.cfg['memory_symbol']
+            instructions=self.instruction_context()
+            self.messages[0]['content'] += '\n\nRead-only operator instructions from symbolic memory:\n'+instructions
             self.messages[0]['content'] += '\nUse symbolic memory at '+symbol+'. Store a concise progress checkpoint at '+symbol+':progress after each concrete change, including completed work, verification, blockers and next steps. Never store secrets. Read only relevant symbols.'
             result=self.rpc('tools/call', {'name':'memory_write','arguments':{'symbol':symbol+':task','text':self.task}},endpoint=self.cfg['memory_mcp'])
             if result.get('isError'):
@@ -297,8 +327,19 @@ class Runner:
         if name in MEMORY and self.cfg.get('memory_symbol'):
             symbol=args.get('symbol','')
             root=self.cfg['memory_symbol']
-            if not isinstance(symbol,str) or not (symbol==root or symbol.startswith(root+':')):
-                return name, 'ERROR [permission]: symbol must be within '+root, True
+            roots=[root] if name in MUTATING else [root]+self.instruction_roots
+            if not isinstance(symbol,str) or not any(symbol==r or symbol.startswith(r+':') for r in roots):
+                return name, 'ERROR [permission]: symbol outside permitted roots', True
+            allowed_keys=set(self.schemas[name]['inputSchema']['properties'])
+            if set(args)-allowed_keys:
+                return name, 'ERROR [schema]: unexpected memory arguments', True
+            if name in ('memory_read','memory_edit'):
+                try:
+                    current=self.memory_call('memory_read',{'symbol':symbol})
+                except RuntimeError as ex:
+                    return name,str(ex),True
+                if current['symbol']!=symbol:
+                    return name,'ERROR [permission]: aliases are not allowed',True
         print(f'  TOOL {name} {args.get("path", "")}', flush=True)
         try:
             response = self.rpc('tools/call', {'name': name, 'arguments': args}, endpoint=self.cfg.get('memory_mcp') if name in MEMORY else None)
