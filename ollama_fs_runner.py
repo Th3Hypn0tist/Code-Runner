@@ -16,10 +16,11 @@ import urllib.request
 from collections import Counter
 from pathlib import Path
 
-VERSION = '1.1.0'
+VERSION = '1.2.0'
 ALLOW = frozenset(('list_files', 'read_file', 'write_file', 'edit_file',
                    'search_files', 'create_directory'))
-MUTATING = frozenset(('write_file', 'edit_file', 'create_directory'))
+MEMORY = frozenset(('memory_list','memory_read','memory_write','memory_edit','memory_search'))
+MUTATING = frozenset(('write_file', 'edit_file', 'create_directory','memory_write','memory_edit'))
 OPTION_KEYS = frozenset((
     'num_ctx', 'num_predict', 'temperature', 'top_k', 'top_p', 'min_p',
     'typical_p', 'repeat_penalty', 'repeat_last_n', 'presence_penalty',
@@ -154,6 +155,8 @@ def parse_think(value):
 class Runner:
     def __init__(self, cfg, resume=False, reset_context=False):
         self.cfg = cfg
+        if cfg.get('memory_symbol') and not cfg.get('memory_mcp'):
+            raise ValueError('memory_symbol requires memory_mcp')
         self.resume = resume
         self.reset_context = reset_context
         self.state_path = Path(cfg['state'])
@@ -165,6 +168,7 @@ class Runner:
         self.settings_hash = hashlib.sha256(json_text({
             'model': cfg['model'], 'options': cfg['resolved_options'],
             'think': cfg.get('think'), 'mcp': cfg['mcp'],
+            'memory_mcp': cfg.get('memory_mcp'), 'memory_symbol': cfg.get('memory_symbol'),
             'prompts_hash': self.prompts_hash}).encode()).hexdigest()
         self.messages = [{'role': 'system', 'content': self.system},
                          {'role': 'user', 'content': self.task}]
@@ -187,13 +191,13 @@ class Runner:
             f.write(json.dumps({'time': time.time(), 'kind': kind,
                                 'data': data}, ensure_ascii=False) + '\n')
 
-    def rpc(self, method, params=None, notify=False):
+    def rpc(self, method, params=None, notify=False, endpoint=None):
         self.seq += 1
         req = {'jsonrpc': '2.0', 'method': method, 'params': params or {}}
         if not notify:
             req['id'] = self.seq
         self.trace('mcp_request', req)
-        response = request_json(self.cfg['mcp'], req, self.cfg['timeout'])
+        response = request_json(endpoint or self.cfg['mcp'], req, self.cfg['timeout'])
         self.trace('mcp_response', response)
         if notify:
             return None
@@ -209,6 +213,14 @@ class Runner:
                         if t['name'] in ALLOW}
         if set(self.schemas) != ALLOW:
             raise RuntimeError('Expected six restricted filesystem tools')
+        if self.cfg.get('memory_mcp'):
+            endpoint = self.cfg['memory_mcp']
+            self.rpc('initialize', {'protocolVersion':'2025-06-18','capabilities':{},'clientInfo':{'name':'code-runner','version':VERSION}}, endpoint=endpoint)
+            self.rpc('notifications/initialized', notify=True, endpoint=endpoint)
+            memory = {t['name']:t for t in self.rpc('tools/list', endpoint=endpoint)['tools'] if t['name'] in MEMORY}
+            if set(memory)!=MEMORY:
+                raise RuntimeError('Expected five memory tools')
+            self.schemas.update(memory)
         self.tools = [{'type': 'function', 'function': {
             'name': t['name'], 'description': t['description'],
             'parameters': t['inputSchema']}} for t in self.schemas.values()]
@@ -216,6 +228,12 @@ class Runner:
             self.load()
         elif self.state_path.exists():
             raise RuntimeError(f'Session exists: {self.state_path}; use --resume or change state path')
+        if not self.resume and self.cfg.get('memory_symbol'):
+            symbol=self.cfg['memory_symbol']
+            self.messages[0]['content'] += '\nUse symbolic memory at '+symbol+'. Store a concise progress checkpoint at '+symbol+':progress after each concrete change, including completed work, verification, blockers and next steps. Never store secrets. Read only relevant symbols.'
+            result=self.rpc('tools/call', {'name':'memory_write','arguments':{'symbol':symbol+':task','text':self.task}},endpoint=self.cfg['memory_mcp'])
+            if result.get('isError'):
+                raise RuntimeError('Cannot initialize symbolic task memory')
         self.trace('session_start', {
             'version': VERSION, 'resume': self.resume, 'model': self.cfg['model'],
             'profile': self.cfg.get('profile'), 'options_sent': self.cfg['resolved_options'],
@@ -261,7 +279,7 @@ class Runner:
     def one_tool(self, call):
         function = call.get('function') or {}
         name, args = function.get('name', ''), function.get('arguments')
-        if name not in ALLOW:
+        if name not in self.schemas:
             return name, 'ERROR [permission]: tool not allowed', True
         if not isinstance(args, dict):
             return name, 'ERROR [schema]: arguments must be a structured object, not JSON text', True
@@ -270,9 +288,14 @@ class Runner:
             args['path'] = '.'
         if name in ('read_file', 'write_file', 'edit_file', 'create_directory') and args.get('path') == '':
             return name, 'ERROR [path]: path must identify a file/directory, not the workspace root', True
+        if name in MEMORY and self.cfg.get('memory_symbol'):
+            symbol=args.get('symbol','')
+            root=self.cfg['memory_symbol']
+            if not isinstance(symbol,str) or not (symbol==root or symbol.startswith(root+':')):
+                return name, 'ERROR [permission]: symbol must be within '+root, True
         print(f'  TOOL {name} {args.get("path", "")}', flush=True)
         try:
-            response = self.rpc('tools/call', {'name': name, 'arguments': args})
+            response = self.rpc('tools/call', {'name': name, 'arguments': args}, endpoint=self.cfg.get('memory_mcp') if name in MEMORY else None)
         except (OSError, TimeoutError, urllib.error.URLError, RuntimeError) as ex:
             # Never auto-retry a write: server may have applied it before disconnect.
             if name in MUTATING:
@@ -315,6 +338,9 @@ class Runner:
                 raise RuntimeError('Too many consecutive tool errors; inspect state/debug log')
 
     def compact(self):
+        if self.cfg.get('memory_symbol'):
+            self.compact_memory()
+            return
         progress_path = self.cfg.get('progress_file')
         if not progress_path:
             raise RuntimeError('Context reset requires configured progress_file checkpoint')
@@ -335,6 +361,39 @@ class Runner:
         self.last = None
         self.repeat = self.idle = self.errors = 0
         self.stats['context_resets'] += 1
+        self.save()
+
+    def compact_memory(self):
+        if self.pending or self.pending_uncertain:
+            raise RuntimeError('Cannot compact unfinished calls')
+        symbol=self.cfg['memory_symbol']+':progress'
+        # Ask the model for a fresh checkpoint, without exposing tools or executing calls.
+        payload={'model':self.cfg['model'],'messages':self.messages+[{'role':'user','content':'Produce a concise standalone checkpoint of completed changes, exact paths, verification, blockers and next actions. Do not call tools.'}],'stream':False}
+        if self.cfg['resolved_options']:
+            payload['options']=self.cfg['resolved_options']
+        if 'think' in self.cfg:
+            payload['think']=self.cfg['think']
+        self.trace('checkpoint_request',payload)
+        reply=request_json(self.cfg['ollama'].rstrip('/')+'/api/chat',payload,self.cfg['timeout'])
+        self.trace('checkpoint_response',reply)
+        msg=reply.get('message',{})
+        progress=msg.get('content','')
+        if msg.get('tool_calls') or not isinstance(progress,str) or not progress.strip() or len(progress)>self.cfg['max_result']:
+            raise RuntimeError('Invalid checkpoint; original context retained')
+        endpoint=self.cfg['memory_mcp']
+        result=self.rpc('tools/call',{'name':'memory_write','arguments':{'symbol':symbol,'text':progress}},endpoint=endpoint)
+        if result.get('isError'):
+            raise RuntimeError('Checkpoint write failed; original context retained')
+        result=self.rpc('tools/call',{'name':'memory_read','arguments':{'symbol':symbol}},endpoint=endpoint)
+        if result.get('isError'):
+            raise RuntimeError('Checkpoint read failed; original context retained')
+        saved=json.loads(result['content'][0]['text'])['text']
+        if saved!=progress:
+            raise RuntimeError('Checkpoint verification failed')
+        self.messages=[{'role':'system','content':self.messages[0]['content']},{'role':'user','content':self.task+'\n\nResume from model-generated checkpoint; verify files before edits:\n'+saved}]
+        self.last=None
+        self.repeat=self.idle=self.errors=0
+        self.stats['context_resets']+=1
         self.save()
 
     def metrics(self):
