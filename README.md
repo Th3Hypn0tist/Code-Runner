@@ -28,7 +28,7 @@ To start a new task, move/remove the old state and log files or supply a new `--
 
 Set `progress_file` to a checkpoint maintained by the bot within the MCP workspace if you want `--resume --reset-context` or `auto_compact`. With no checkpoint path, context reset intentionally refuses to discard history. The context guard is active when `num_ctx` is explicitly configured. Token counts are Ollama-reported counts and **not** a measured cache hit rate.
 
-All requests, responses and basic counters are persisted under `sessions/`. **Debug logs contain model messages and full file/tool contents**; do not publish them. User must run tests, review changes and perform Git operations. Bot can only call the six restricted filesystem tools; no shell, execution or Git is exposed through MCP. The filesystem daemon itself is unchanged.
+All requests, responses and basic counters are persisted under `sessions/`. **Debug logs contain model messages and full file/tool contents**; do not publish them. User must run tests, review changes and perform Git operations. Bot can only call the six restricted filesystem tools; no shell, execution or Git is exposed through MCP. The filesystem daemon is a separate project: https://github.com/Th3Hypn0tist/FS-MCP. Code-Runner communicates with it exclusively through its existing HTTP MCP endpoint. Do not copy or vendor the FS-MCP server into this repository.
 
 ## Tests
 
