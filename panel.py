@@ -49,6 +49,18 @@ def new_task():
     folder = SESSIONS/f"{number:04d}"
     folder.mkdir(mode=0o700)
     cfg.update(state=str(folder/"state.json"),log=str(folder/"debug.jsonl"),project=project)
+    if ':' in project or any(ord(c)<32 for c in project):
+        raise ValueError('Invalid project symbol')
+    registry=input('MCP registry path [configured/default endpoints]: ').strip() or cfg.get('mcp_registry')
+    if registry:
+        services=load_json(Path(registry).expanduser())['services']
+        endpoints={item.get('id'): 'http://127.0.0.1:'+str(item['port'])+'/mcp' for item in services}
+        cfg['mcp']=endpoints['FS']
+        cfg['memory_mcp']=endpoints['SM']
+    else:
+        cfg.setdefault('memory_mcp','http://127.0.0.1:9998/mcp')
+    cfg['memory_symbol']='MCP#:SM:'+project+':'+folder.name
+    cfg['auto_compact']=True
     atomic_json(folder/"config.json",cfg)
     launch(folder)
 
