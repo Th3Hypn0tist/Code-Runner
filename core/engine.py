@@ -78,10 +78,10 @@ class Engine:
                 continue
             if status not in ("pending","uncertain","verified"):
                 raise RuntimeError("Unknown mutation state")
-            actual=self.read_full(record["path"],allow_missing=True)
+            actual=self.mutation_state(record)
             if actual==record["after"]:
                 record["status"]="verified"
-                record["sha256"]=hashlib.sha256(actual.encode()).hexdigest()
+                if record.get("operation")!="create_directory": record["sha256"]=hashlib.sha256(actual.encode()).hexdigest()
             elif status!="verified" and target is None and actual==record["before"]:
                 record["status"]="rejected"
                 record["recovery"]="Original content observed; saved call not replayed"
@@ -199,11 +199,32 @@ class Engine:
             raise ValueError("Partial read: mutation denied")
         return body
 
+    def directory_state(self,path):
+        parent,_,name=path.rpartition("/")
+        offset=0
+        for _ in range(1000):
+            result=self.fs("list_files",{"path":parent or ".","offset":offset,"limit":2000})
+            page=json.loads(result["content"][0]["text"])
+            for entry in page["entries"]:
+                if entry["name"]==name:
+                    return entry["type"]
+            next_offset=page.get("next_offset")
+            if next_offset is None: return None
+            if type(next_offset) is not int or next_offset<=offset: raise ValueError("Invalid directory pagination")
+            offset=next_offset
+        raise ValueError("Directory lookup exceeds page budget")
+
+    def mutation_state(self,record):
+        if record.get("operation")=="create_directory":
+            return self.directory_state(record["path"])
+        return self.read_full(record["path"],allow_missing=True)
+
     def execute(self,fn,journal):
         name,args=fn.get("name"),fn.get("arguments")
         if not isinstance(name,str) or not isinstance(args,dict):
             raise ValueError("Arguments must be an object")
         if name in ("list_files","read_file","search_files"):
+            if name in ("list_files","search_files") and args.get("path")=="" : args=dict(args,path=".")
             return self.fs(name,args)
         if name=="write_file":
             if set(args)!={"path","content"} or not all(isinstance(v,str) for v in args.values()):
@@ -212,6 +233,16 @@ class Engine:
             before=None
             operation="create_file"
             payload={"path":path,"content":after}
+        elif name=="create_directory":
+            if set(args)!={"path"} or not isinstance(args["path"],str): raise ValueError("Invalid directory arguments")
+            path=args["path"]
+            if any(not p or p in (".","..",".git") or p.startswith(".fs-mcp-") or "\\x00" in p for p in path.split("/")):
+                raise ValueError("Invalid directory path")
+            before=self.directory_state(path)
+            if before is not None: raise ValueError("Destination already exists")
+            after="directory"
+            operation="create_directory"
+            payload={"path":path}
         elif name=="edit_file":
             if set(args)!={"path","old_text","new_text"} or not all(isinstance(v,str) for v in args.values()):
                 raise ValueError("Invalid edit arguments")
@@ -228,10 +259,11 @@ class Engine:
             raise ValueError("Only one mutation per path per cycle")
         if before==after:
             raise ValueError("No-op edit")
-        try:
-            check(path,before,after)
-        except SyntaxError as ex:
-            raise ValueError("Invalid Python syntax") from ex
+        if operation!="create_directory":
+            try:
+                check(path,before,after)
+            except SyntaxError as ex:
+                raise ValueError("Invalid Python syntax") from ex
         record={"operation":operation,"path":path,"before":before,"after":after,"status":"pending"}
         journal.setdefault("mutations",[]).append(record)
         self.save_journal(journal)
@@ -249,13 +281,13 @@ class Engine:
                 raise ValueError(message)
             raise RuntimeError("Mutation outcome requires reconciliation")
         try:
-            actual=self.read_full(path)
+            actual=self.mutation_state(record)
         except Exception as ex:
             raise RuntimeError("Cannot verify edit") from ex
         if actual!=after:
             raise RuntimeError("Edit verification mismatch")
         record["status"]="verified"
-        record["sha256"]=hashlib.sha256(actual.encode()).hexdigest()
+        if record.get("operation")!="create_directory": record["sha256"]=hashlib.sha256(actual.encode()).hexdigest()
         self.save_journal(journal)
         return result
 
@@ -272,6 +304,10 @@ class Engine:
         if not resume:
             seed=initial(self.task)
             seed["related_symbols"]=self.cfg.get("related_symbols",[])
+            for symbol in seed["related_symbols"]:
+                if not isinstance(symbol,str) or not any(symbol.startswith(root+":") for root in [self.root]+self.r.instruction_roots):
+                    raise ValueError("Related symbol outside permitted roots")
+                self.memory.read(symbol)
             initial_text=json.dumps(validate(seed,self.task))
             self.r.memory_call("memory_create_session",{"symbol":self.root,"task":self.r.task,"handover":initial_text})
             if self.memory.read(self.task)!=self.r.task or self.memory.read(self.address)!=initial_text:
@@ -292,7 +328,7 @@ class Engine:
                     raise ValueError("Related symbols exceed context budget")
             messages=[{"role":"system","content":self.r.system+"\n"+instructions},
                       {"role":"user","content":json.dumps({"task":self.memory.read(self.task),"handover":state,"related":related},ensure_ascii=False)}]
-            msg=self.infer(messages,[t for t in self.r.tools if t["function"]["name"] in ("list_files","read_file","search_files","edit_file","write_file")])
+            msg=self.infer(messages,[t for t in self.r.tools if t["function"]["name"] in ("list_files","read_file","search_files","edit_file","write_file","create_directory")])
             if self.paused: return state
             calls=msg.get("tool_calls") or []
             if not isinstance(calls,list) or len(calls)>64: raise ValueError("Invalid tool calls")
