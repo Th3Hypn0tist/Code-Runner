@@ -29,10 +29,20 @@ class Sessions:
     def entries(self):
         return sorted(self.directory.glob("cr200-*/runner.json"),reverse=True)
     def active(self):
-        return self.process is not None and self.process.poll() is None
+        if self.process is None: return False
+        code=self.process.poll()
+        if code is None: return True
+        self.process=None
+        if code:
+            detail=self.metrics().get("current_action","")
+            self.status=f"Runner exited ({code}). {detail} See F9."
+        else:
+            self.status="Runner stopped: "+self.metrics().get("task_status","unknown")
+        return False
     def select(self,path):
         if self.active(): raise RuntimeError("Pause runner before switching sessions")
         self.current=path
+        self.status="Session selected. F1 / 2 resumes existing sessions."
     def config(self):
         return load_json(self.current) if self.current else self.base
     def create(self,task,title,related):
