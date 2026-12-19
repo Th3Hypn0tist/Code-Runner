@@ -4,6 +4,7 @@ import argparse
 import json
 import os
 import socket
+import signal
 import subprocess
 import sys
 import tempfile
@@ -49,11 +50,16 @@ def main():
             {"tool_calls":[{"function":{"name":"edit_file","arguments":{"path":"smoke.py","old_text":"1","new_text":"2"}}}]},
             {"content":json.dumps({"status":"complete","summary":"Created and edited smoke.py"})}]
         calls=[]
+        entered=threading.Event()
+        pause_gate=threading.Event()
         class Model(BaseHTTPRequestHandler):
             def do_POST(self):
                 req=json.loads(self.rfile.read(int(self.headers["Content-Length"])))
                 calls.append(req)
                 msg=stages[len(calls)-1]
+                if len(calls)==2:
+                    entered.set()
+                    if not pause_gate.wait(10): raise RuntimeError("Pause signal test timed out")
                 data=json.dumps({"message":msg,"done":False})+"\n"+json.dumps({
                     "done":True,"prompt_eval_count":100,"eval_count":20,
                     "eval_duration":1000000000,"total_duration":2000000000})+"\n"
@@ -80,8 +86,18 @@ def main():
             cfg_path=root/"runner.json"
             cfg_path.write_text(json.dumps(cfg))
             cmd=[sys.executable,str(runner),"--config",str(cfg_path)]
-            subprocess.run(cmd,check=True,env=env,cwd=root,timeout=30)
+            first=subprocess.Popen(cmd,env=env,cwd=root)
+            try:
+                assert entered.wait(10),"Semantic inference not reached"
+                first.send_signal(signal.SIGTERM)
+                pause_gate.set()
+                assert first.wait(timeout=30)==0
+            finally:
+                pause_gate.set()
+                if first.poll() is None: first.kill(); first.wait()
             assert (workspace/"smoke.py").read_text()=="value = 1\n"
+            paused=json.loads((root/"events.json").read_text())
+            assert paused["task_status"]=="paused" and paused["handover_revision"]==1
             subprocess.run(cmd+["--resume"],check=True,env=env,cwd=root,timeout=30)
             assert (workspace/"smoke.py").read_text()=="value = 2\n"
             event=json.loads((root/"events.json").read_text())
