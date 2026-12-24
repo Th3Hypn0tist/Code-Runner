@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 """Local WebEngine Expose bridge. No shell, Git or arbitrary file endpoint."""
 import argparse
+import base64
+import ipaddress
 import json
 import re
 import secrets
@@ -167,10 +169,29 @@ class Handler(BaseHTTPRequestHandler):
         self.wfile.write(data)
 
     def valid_host(self):
-        return self.headers.get("Host") in (f"127.0.0.1:{self.server.server_port}",f"localhost:{self.server.server_port}")
+        address=self.connection.getsockname()[0]
+        hosts={f"{address}:{self.server.server_port}"}
+        if ipaddress.ip_address(address).is_loopback:
+            hosts.add(f"localhost:{self.server.server_port}")
+        return self.headers.get("Host") in hosts
+
+    def authorized(self):
+        if not self.valid_host():
+            self.reply(403,{"error":"Access via the server IP address"})
+            return False
+        expected=self.server.operator_auth
+        if expected and not secrets.compare_digest(
+                self.headers.get("Authorization","").encode(),expected):
+            self.send_response(401)
+            self.send_header("WWW-Authenticate",'Basic realm="Code-Runner"')
+            self.send_header("Cache-Control","no-store")
+            self.send_header("Content-Length","0")
+            self.end_headers()
+            return False
+        return True
 
     def do_GET(self):
-        if not self.valid_host(): return self.reply(403,{"error":"Loopback only"})
+        if not self.authorized(): return
         static={"/":("index.html","text/html"),"/web/boot.js":("boot.js","text/javascript"),
                 "/web/style.css":("style.css","text/css"),"/app/re/renderers/workspace.js":("workspace.js","text/javascript")}
         if self.path in static:
@@ -189,7 +210,8 @@ class Handler(BaseHTTPRequestHandler):
         self.reply(404,{"error":"Not found"})
 
     def do_POST(self):
-        if not self.valid_host() or self.headers.get("Origin") not in (None,"http://"+self.headers.get("Host","")) or not secrets.compare_digest(self.headers.get("X-Expose-Token",""),self.server.token):
+        if not self.authorized(): return
+        if self.headers.get("Origin") not in (None,"http://"+self.headers.get("Host","")) or not secrets.compare_digest(self.headers.get("X-Expose-Token",""),self.server.token):
             return self.reply(403,{"error":"Local operator boundary"})
         if self.headers.get_content_type()!="application/json" or self.headers.get("Transfer-Encoding"):
             return self.reply(415,{"error":"JSON required"})
@@ -213,17 +235,24 @@ def main():
     parser=argparse.ArgumentParser()
     parser.add_argument("--config",default="config/runner.json")
     parser.add_argument("--webengine",type=Path,default=ROOT.parent/"WebEngine")
-    parser.add_argument("--port",type=int,default=8080)
+    parser.add_argument("--host",type=ipaddress.IPv4Address,default=ipaddress.IPv4Address("127.0.0.1"))
+    parser.add_argument("--port",type=int,default=8885)
     args=parser.parse_args()
     base=load_json(Path(args.config))
     webengine=args.webengine.resolve()
     if not (webengine/"webengine.js").is_file(): parser.error("Provide local WebEngine checkout with --webengine")
     expose=Expose(base,base.get("memory_mcp") or "http://127.0.0.1:9998/mcp")
-    with HTTPServer(("127.0.0.1",args.port),Handler) as server:
+    with HTTPServer((str(args.host),args.port),Handler) as server:
         server.expose=expose
         server.webengine=webengine
         server.token=secrets.token_urlsafe(32)
-        print(f"WebEngine Expose: http://127.0.0.1:{server.server_port}",flush=True)
+        server.operator_auth=None
+        if not args.host.is_loopback:
+            password=secrets.token_urlsafe(24)
+            server.operator_auth=b"Basic "+base64.b64encode(("operator:"+password).encode())
+            print("LAN login: operator / "+password,flush=True)
+            print("Trusted LAN only: HTTP is not encrypted. No AccessCore.",flush=True)
+        print(f"WebEngine Expose: http://{args.host}:{server.server_port}",flush=True)
         try: server.serve_forever()
         except KeyboardInterrupt: pass
         finally: expose.pause(); expose.pause_routine()
