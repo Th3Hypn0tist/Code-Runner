@@ -1,0 +1,1 @@
+Return only a JSON tool definition: description, implementation, arguments (JSON Schema object), and optional returns. Do not execute or save the generated tool. Use implementation type q, mcp, python or shell.

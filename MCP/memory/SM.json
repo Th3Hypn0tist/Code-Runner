@@ -1,0 +1,8 @@
+{
+  "endpoint": "http://127.0.0.1:9998/mcp",
+  "tools": [
+    "memory_read",
+    "memory_list"
+  ],
+  "timeout": 60
+}

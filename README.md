@@ -138,12 +138,11 @@ For loopback-only remote use, tunnel with `ssh -L 8885:127.0.0.1:8885 salanimi@h
   owns projections and actions, and `ui/qcue.py` is the terminal panel.
 - `core/sessions.py` owns coding task sessions shared by both interfaces.
 - WebEngine projects task/session state and exposes operator actions.
-- The command catalog defines command references and JSON parameters.
-- The routine is an ordered list of bindings to catalog IDs, saved locally in
-  `sessions/routine-design.json`.
-- RoutineRunner dispatches the selected commands via Q's `qc` interface.
-  The first Q backend is Ollama (`Q:models`, `Q:infer`, `Q:embed`).
-  Pause stops before the next command; it does not cancel an in-flight call.
+- See developer/WORKLIST.md for current status.
+- File adapters resolve extensionless symbols into definitions under MCP, TOOLS, ROLES, ROUTINES and CHATTYPES. Tool arguments are JSON Schema contracts. Routine steps bind arguments and optionally a role, under a routine master role.
+- RoutineRunner forwards ordered bound calls to qc. The tool adapter dispatches Q (Ollama) or a configured MCP instance. Local shell/Python execution is disabled until an execution boundary exists.
+- Chat types lock a routine per chat. Text and generated routine/tool/role drafts are displayed; drafts are not executed or saved automatically.
+- The old routine-design.json is not migrated automatically. Pause stops before the next command; it does not cancel an in-flight call.
 - The existing Code-Runner coding workflow (start/pause/resume and FS/SM
   operations) still uses its existing verified state machine; it is not yet
   represented as the editable routine list. No node editor or training.

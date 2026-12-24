@@ -1,0 +1,13 @@
+{
+  "description": "List available models",
+  "implementation": {
+    "type": "q",
+    "command": "Q:models"
+  },
+  "arguments": {
+    "type": "object",
+    "properties": {},
+    "required": [],
+    "additionalProperties": false
+  }
+}

@@ -1,0 +1,35 @@
+{
+  "description": "Run local model inference",
+  "implementation": {
+    "type": "q",
+    "command": "Q:infer"
+  },
+  "arguments": {
+    "type": "object",
+    "properties": {
+      "messages": {
+        "type": "array",
+        "items": {
+          "type": "object"
+        }
+      },
+      "master_role": {
+        "type": "string"
+      },
+      "role": {
+        "type": "string"
+      },
+      "tools": {
+        "type": "array",
+        "items": {
+          "type": "object"
+        }
+      },
+      "response_format": {}
+    },
+    "required": [
+      "messages"
+    ],
+    "additionalProperties": false
+  }
+}

@@ -1,0 +1,9 @@
+{
+  "endpoint": "http://127.0.0.1:9999/mcp",
+  "tools": [
+    "list_files",
+    "read_file",
+    "search_files"
+  ],
+  "timeout": 60
+}

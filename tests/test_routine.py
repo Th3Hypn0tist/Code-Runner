@@ -2,26 +2,25 @@ import unittest
 from core.routine import RoutineRunner
 from core.backend import BackendRegistry
 
-
 class RoutineTests(unittest.TestCase):
     def test_order_and_binding(self):
         seen=[]
-        design={"commands":{"a":{"command":"Q:models","parameters":{}},
-                            "b":{"command":"Q:embed","parameters":{"model":"x","input":"a"}}},
-                "routine":["b","a","b"]}
+        steps=[{"id":str(i),"command":cmd,"parameters":params} for i,(cmd,params) in enumerate([
+            ("Q:embed",{"model":"x","input":"a"}),("Q:models",{}),("Q:embed",{"model":"x","input":"a"})])]
         r=RoutineRunner()
-        r.start(design,lambda command,params:seen.append((command,params)),{"Q:models","Q:embed"})
+        r.start(steps,lambda command,params:seen.append((command,params)))
         r.thread.join(1)
         self.assertEqual(r.status["status"],"complete")
         self.assertEqual([x[0] for x in seen],["Q:embed","Q:models","Q:embed"])
         self.assertEqual(seen[0][1],{"model":"x","input":"a"})
 
-    def test_unknown_command_rejected_before_run(self):
+    def test_runner_forwards_unknown_command_without_validation(self):
+        seen=[]
         r=RoutineRunner()
-        with self.assertRaises(ValueError):
-            r.start({"commands":{"x":{"command":"X:exec","parameters":{}}},"routine":["x"]},
-                    lambda *_:self.fail("Unexpected call"),{"Q:models"})
-        self.assertFalse(r.active())
+        r.start([{"id":"x","command":"X:exec","parameters":{"arbitrary":1}}],
+                lambda command,args:seen.append((command,args)))
+        r.thread.join(1)
+        self.assertEqual(seen,[("X:exec",{"arbitrary":1})])
 
     def test_failed_call_stops_routine(self):
         r=RoutineRunner()
@@ -29,11 +28,10 @@ class RoutineTests(unittest.TestCase):
         def qc(command,parameters):
             seen.append(command)
             raise RuntimeError("offline")
-        r.start({"commands":{"a":{"command":"Q:models","parameters":{}}},"routine":["a","a"]},
-                qc,{"Q:models"})
+        r.start([{"id":str(i),"command":"Q:models","parameters":{}} for i in range(2)],qc)
         r.thread.join(1)
         self.assertEqual(r.status["status"],"error")
-        self.assertEqual(seen,["Q:models"])
+        self.assertEqual(seen,[ "Q:models"])
 
     def test_authority_gate(self):
         b=BackendRegistry()

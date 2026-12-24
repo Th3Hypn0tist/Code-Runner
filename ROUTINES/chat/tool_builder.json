@@ -1,0 +1,15 @@
+{
+  "master_role": "#ROLES:tool_builder",
+  "steps": [
+    {
+      "tool": "#TOOLS:Q:infer",
+      "arguments": {
+        "messages": {
+          "$input": "messages"
+        },
+        "response_format": "json"
+      },
+      "role": ""
+    }
+  ]
+}

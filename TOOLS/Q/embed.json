@@ -1,0 +1,21 @@
+{
+  "description": "Create embeddings",
+  "implementation": {
+    "type": "q",
+    "command": "Q:embed"
+  },
+  "arguments": {
+    "type": "object",
+    "properties": {
+      "model": {
+        "type": "string"
+      },
+      "input": {}
+    },
+    "required": [
+      "model",
+      "input"
+    ],
+    "additionalProperties": false
+  }
+}

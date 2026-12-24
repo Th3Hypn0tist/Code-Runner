@@ -1,0 +1,1 @@
+Return only a JSON object defining a routine. Shape: {"master_role":"#ROLES:assistant","steps":[{"tool":"#TOOLS:Q:models","arguments":{},"role":""}]}. Use only supplied tool and role symbols. Do not execute or save the generated routine.

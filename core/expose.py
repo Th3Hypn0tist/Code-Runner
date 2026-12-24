@@ -1,6 +1,4 @@
 """Transport-neutral WebEngine projections and operator actions."""
-import json
-import re
 from pathlib import Path
 from core.backend import BackendRegistry
 from ollama_fs_runner import atomic_json, load_json, OPTION_KEYS
@@ -8,23 +6,22 @@ from core.q import OllamaQ
 from core.routine import RoutineRunner
 from core.events import NullEvents
 from core.sessions import Sessions
+from core.definitions import Definitions
+from core.binder import bind
+from core.tool_adapter import ToolQC, tool_schema
+from core.chats import Chats
 
 ROOT=Path(__file__).resolve().parents[1]
-INITIAL_COMMANDS=[
-    {"id":"models","command":"Q:models","parameters":{}},
-    {"id":"chat","command":"Q:infer","parameters":{"messages":[{"role":"user","content":"Hello"}]}},
-    {"id":"embedding","command":"Q:embed","parameters":{"model":"nomic-embed-text-v2-moe","input":"Example text"}},
-]
-SEGMENT=re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]*$")
-COMMAND=re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]*:[A-Za-z0-9][A-Za-z0-9_-]*$")
 
 
 class Expose:
-    def __init__(self,base,endpoint,design_path=None):
+    def __init__(self,base,endpoint):
         self.sessions=Sessions(base,endpoint)
-        self.design_path=design_path or ROOT/"sessions"/"routine-design.json"
+        self.definitions=Definitions(ROOT)
+        self.selected_routine="#ROUTINES:models"
         self.registry=BackendRegistry()
         self.routine=RoutineRunner()
+        self.chats=Chats(ROOT/"sessions"/"chats",self.definitions,self.routine)
         def fields(**types): return {k:{"type":v} for k,v in types.items()}
         def add(ref,handler,label,params=None,required=()):
             self.registry.register(ref,handler,label=label,fields=params,required=required)
@@ -33,29 +30,30 @@ class Expose:
         add("RE:start",lambda:self.start(False),"Start")
         add("RE:resume",lambda:self.start(True),"Resume")
         add("RE:pause",self.pause,"Pause")
-        add("RE:save_design",self.save_design,"Save routine draft",fields(commands="object",routine="array"),("commands","routine"))
+        add("RE:save_definition",self.save_definition,"Save definition",fields(symbol="string",definition="object"),("symbol","definition"))
+        add("RE:select_routine",self.select_routine,"Select routine",fields(symbol="string"),("symbol",))
+        add("RE:new_chat",self.chats.create,"New chat",fields(type="string"),("type",))
+        add("RE:send_chat",self.send_chat,"Send chat message",fields(id="string",text="string"),("id","text"))
         add("Q:configure",self.configure,"Save model settings",fields(model="string",options="object",think="string"),("model","options","think"))
         add("Q:models",self.models,"Refresh models")
         add("RE:run_routine",self.run_routine,"Run command list")
         add("RE:pause_routine",self.pause_routine,"Pause command list")
 
     def design(self):
-        if self.design_path.exists(): return load_json(self.design_path)
-        return {"commands":{c["id"]:{"command":c["command"],"parameters":c["parameters"]} for c in INITIAL_COMMANDS},
-                "routine":["models"]}
+        return self.definitions.get(self.selected_routine)
 
-    def save_design(self,commands,routine):
-        if len(commands)>256 or len(routine)>512: raise ValueError("Design too large")
-        for key,value in commands.items():
-            if not isinstance(key,str) or not SEGMENT.fullmatch(key): raise ValueError("Invalid command id")
-            if not isinstance(value,dict) or set(value)!={"command","parameters"}: raise ValueError("Invalid command record")
-            if not isinstance(value["command"],str) or not COMMAND.fullmatch(value["command"]): raise ValueError("Use DOMAIN:ACTION")
-            if not isinstance(value["parameters"],dict): raise ValueError("Parameters must be an object")
-        if any(ref not in commands for ref in routine): raise ValueError("Unknown routine command binding")
-        design={"commands":commands,"routine":routine}
-        if len(json.dumps(design).encode())>262144: raise ValueError("Design too large")
-        atomic_json(self.design_path,design)
-        return design
+    def select_routine(self,symbol):
+        if not symbol.startswith("#ROUTINES:"): raise ValueError("Expected routine symbol")
+        self.definitions.get(symbol)
+        self.selected_routine=symbol
+        return self.design()
+
+    def save_definition(self,symbol,definition):
+        return self.definitions.put(symbol,definition)
+
+    def send_chat(self,id,text):
+        if self.sessions.active(): raise ValueError("Coding task already active")
+        return self.chats.send(id,text,self.q().qc)
 
     def create(self,title,task,required_files=None,related_symbols=None):
         if not title.strip() or not task.strip() or len(title)>200 or len(task)>120000: raise ValueError("Task/title invalid")
@@ -105,7 +103,9 @@ class Expose:
     def run_routine(self):
         if self.sessions.active() or self.routine.active():
             raise ValueError("Another inference routine is active")
-        return self.routine.start(self.design(),self.q().qc,("Q:models","Q:infer","Q:embed"))
+        catalog=self.definitions.catalog()
+        steps=bind(self.design(),catalog)
+        return self.routine.start(steps,ToolQC(catalog,self.q().qc))
 
     def pause_routine(self):
         return self.routine.pause()
@@ -143,6 +143,11 @@ class Expose:
             data={"renderer":"/app/re/renderers/workspace.js","projection":{"state":"#RE:STATE","design":"#RE:DESIGN"}}
         elif symbol=="#RE:STATE": data=self.snapshot()
         elif symbol=="#RE:DESIGN": data=self.design()
+        elif symbol=="#RE:CATALOG": data=self.definitions.catalog()
+        elif symbol=="#RE:SELECTED_ROUTINE": data={"symbol":self.selected_routine}
+        elif symbol=="#RE:CHATS": data={"chats":self.chats.list()}
+        elif symbol=="#RE:CHAT": data=self.chats.read(context["id"])
+        elif symbol=="#RE:TOOL_SCHEMAS": data={"tools":[tool_schema(ref,value) for ref,value in self.definitions.catalog()["TOOLS"].items()]}
         elif symbol=="#RE:ROUTINE_STATUS": data=self.routine.status
         elif symbol=="#Q:CAPABILITIES": data={"backend":"Ollama","options":sorted(OPTION_KEYS),"actions":self.registry.capabilities()}
         elif symbol.startswith("#ACTION:"): data=self.registry.declaration(symbol[len("#ACTION:"):])

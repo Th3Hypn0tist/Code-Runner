@@ -16,7 +16,7 @@ class OllamaQ:
     def qc(self,command,parameters):
         """Q command entry point; no domain execution."""
         if command=="Q:infer":
-            if set(parameters)-{"messages","tools","response_format"} or not isinstance(parameters.get("messages"),list):
+            if set(parameters)-{"messages","tools","response_format","master_role","role"} or not isinstance(parameters.get("messages"),list):
                 raise ValueError("Invalid inference parameters")
             return self.infer(**parameters)
         if command=="Q:models":
@@ -33,7 +33,11 @@ class OllamaQ:
                 return json.load(response)
         raise ValueError("Unknown Q command")
 
-    def infer(self,messages,tools=None,response_format=None):
+    def infer(self,messages,tools=None,response_format=None,master_role=None,role=None):
+        for text in (master_role,role):
+            if text is not None and not isinstance(text,str): raise ValueError("Role must be text")
+        if master_role or role:
+            messages=[{"role":"system","content":"\n\n".join(x for x in (master_role,role) if x)}]+messages
         payload={"model":self.cfg["model"],"messages":messages,"stream":True,
                  "options":self.cfg["resolved_options"]}
         if "think" in self.cfg: payload["think"]=self.cfg["think"]

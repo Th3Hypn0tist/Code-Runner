@@ -25,7 +25,7 @@ def panel(server,address,password):
                     task_active=expose.sessions.active()
                     task_status=expose.sessions.status
                 except (OSError,ValueError,RuntimeError,KeyError) as exc:
-                    design={"commands":{},"routine":[]}
+                    design={"steps":[]}
                     active=expose.routine.active()
                     task_active=expose.sessions.active()
                     status={}
@@ -51,7 +51,7 @@ def panel(server,address,password):
             # During and after a run, show the frozen cue list, not edited bindings.
             steps=status.get("steps")
             if steps is None:
-                steps=[{"id":ref,"command":design["commands"].get(ref,{}).get("command","?")} for ref in design["routine"]]
+                steps=[{"id":str(i+1),"command":step["tool"]} for i,step in enumerate(design["steps"])]
             done=len(status.get("results",[]))
             for i,step in enumerate(steps[:max(0,h-12)]):
                 state="WAITING"
@@ -76,6 +76,6 @@ def panel(server,address,password):
                         dispatch("RE:pause")
                         closing=True
                     notice=""
-            except (ValueError,RuntimeError,OSError) as exc: notice=str(exc)
+            except (ValueError,RuntimeError,OSError,KeyError) as exc: notice=str(exc)
 
     curses.wrapper(draw)

@@ -53,7 +53,7 @@ class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
         if not self.authorized(): return
         static={"/":("index.html","text/html"),"/web/boot.js":("boot.js","text/javascript"),
-                "/web/style.css":("style.css","text/css"),"/app/re/renderers/workspace.js":("workspace.js","text/javascript")}
+                "/web/style.css":("style.css","text/css"),"/web/editors.js":("editors.js","text/javascript"),"/app/re/renderers/workspace.js":("workspace.js","text/javascript")}
         if self.path in static:
             name,mime=static[self.path]
             data=(ROOT/"web"/name).read_bytes()
