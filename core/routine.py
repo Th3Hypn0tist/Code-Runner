@@ -22,7 +22,8 @@ class RoutineRunner:
             if record["command"] not in allowed:
                 raise ValueError("Unbound backend command: "+record["command"])
         self.stop.clear()
-        self.status={"status":"running","results":[]}
+        self.status={"status":"running","results":[],
+                     "steps":[{"id":ref,"command":record["command"]} for ref,record in steps]}
         def run():
             try:
                 for ref,record in steps:

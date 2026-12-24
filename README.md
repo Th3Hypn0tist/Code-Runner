@@ -126,11 +126,17 @@ python3 web.py --webengine ../WebEngine --host 0.0.0.0 --port 8885
 ```
 
 Open `http://<server-ip>:8885` using the server's numeric IPv4 address.
-LAN binding prints a temporary operator login in the terminal at startup.
+LAN binding shows a temporary operator login in Q-Cue (or prints it in headless mode).
+The Q-Cue terminal panel monitors the same routine as the browser: R runs,
+P pauses the routine, T pauses the coding task, Q requests a graceful exit.
+Use `--headless` to run without the panel (also automatic without a TTY).
 HTTP is not encrypted; use only on a trusted LAN. This is **not** AccessCore.
 The default bind is loopback (`127.0.0.1`) and default port is 8885.
 For loopback-only remote use, tunnel with `ssh -L 8885:127.0.0.1:8885 salanimi@homebrain`.
 
+- `web.py` is the launcher; `core/webserver.py` owns HTTP, `core/expose.py`
+  owns projections and actions, and `ui/qcue.py` is the terminal panel.
+- `core/sessions.py` owns coding task sessions shared by both interfaces.
 - WebEngine projects task/session state and exposes operator actions.
 - The command catalog defines command references and JSON parameters.
 - The routine is an ordered list of bindings to catalog IDs, saved locally in
