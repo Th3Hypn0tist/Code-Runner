@@ -115,3 +115,28 @@ and SM HTTP services on temporary loopback ports and scripted Ollama NDJSON.
 It exercises create-only, SIGTERM during a cycle, recovery, resume and CAS
 edit. It does not evaluate a real model or exercise the interactive curses UI.
 
+
+### Standalone WebEngine workspace (experimental)
+
+Run from the Code-Runner root with the separate WebEngine browser-runtime
+checkout next to it:
+
+```bash
+python3 web.py --webengine ../WebEngine --port 8080
+```
+
+Open http://127.0.0.1:8080. For a remote homebrain, use a local SSH tunnel
+(`ssh -L 8080:127.0.0.1:8080 salanimi@homebrain`). The server is loopback-only
+and uses a local operator token; it is **not** AccessCore and must not be exposed
+to an untrusted network.
+
+- WebEngine projects task/session state and exposes operator actions.
+- The command catalog defines command references and JSON parameters.
+- The routine is an ordered list of bindings to catalog IDs, saved locally in
+  `sessions/routine-design.json`.
+- RoutineRunner dispatches the selected commands via Q's `qc` interface.
+  The first Q backend is Ollama (`Q:models`, `Q:infer`, `Q:embed`).
+  Pause stops before the next command; it does not cancel an in-flight call.
+- The existing Code-Runner coding workflow (start/pause/resume and FS/SM
+  operations) still uses its existing verified state machine; it is not yet
+  represented as the editable routine list. No node editor or training.

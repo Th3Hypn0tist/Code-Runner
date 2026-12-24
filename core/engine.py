@@ -36,6 +36,7 @@ import fcntl
 import time
 import urllib.request
 from core.events import NullEvents
+from core.q import OllamaQ
 from contextlib import contextmanager
 
 class Engine:
@@ -43,6 +44,7 @@ class Engine:
         self.r=transport
         self.events=events or NullEvents()
         self.cfg=transport.cfg
+        self.q=OllamaQ(self.cfg,self.events,self.r.trace)
         self.root=self.cfg["memory_symbol"]
         self.memory=Memory(transport)
         self.task=self.root+":task"
@@ -190,68 +192,8 @@ class Engine:
         raise ValueError("Semantic checkpoint invalid after three attempts") from error
 
     def infer(self,messages,tools=None):
-        payload={"model":self.cfg["model"],"messages":messages,"stream":True,
-                 "options":self.cfg["resolved_options"]}
-        if "think" in self.cfg: payload["think"]=self.cfg["think"]
-        if tools: payload["tools"]=tools
-        else: payload["format"]=SEMANTIC_SCHEMA
-        raw=json.dumps(payload,ensure_ascii=False).encode("utf-8")
-        ctx=self.cfg["resolved_options"]["num_ctx"]
-        # Conservative byte budget; this is not a tokenizer.
-        budget=int(ctx*float(self.cfg.get("context_guard_fraction",0.8))*3)
-        if len(raw)>budget:
-            raise RuntimeError("Estimated context budget exceeded")
-        self.r.trace("inference_request",payload)
-        self.events.emit(current_action="inference",prompt_tokens=None,generated_tokens=None,
-                         context_usage=None,generation_tok_s=None,inference_tok_s=None,
-                         end_to_end_tok_s=None,ttft=None,reasoning="")
-        req=urllib.request.Request(self.cfg["ollama"].rstrip("/")+"/api/chat",
-             raw,{"Content-Type":"application/json","Accept":"application/x-ndjson"},method="POST")
-        started=time.monotonic()
-        first=None
-        last_event=0.0
-        message={"role":"assistant","content":"","thinking":"","tool_calls":[]}
-        final=None
-        received=0
-        with urllib.request.urlopen(req,timeout=self.cfg["timeout"]) as response:
-            for line in response:
-                if not line.strip(): continue
-                received+=len(line)
-                if received>16*1024*1024: raise RuntimeError("Inference response size limit exceeded")
-                chunk=json.loads(line)
-                if chunk.get("error"): raise RuntimeError(str(chunk["error"]))
-                part=chunk.get("message",{})
-                if not isinstance(part,dict): raise ValueError("Invalid streamed message")
-                now=time.monotonic()
-                for field in ("content","thinking"):
-                    value=part.get(field,"")
-                    if not isinstance(value,str): raise ValueError("Invalid streamed text")
-                    message[field]+=value
-                    if value and first is None: first=now-started
-                if part.get("tool_calls"):
-                    if not isinstance(part["tool_calls"],list): raise ValueError("Invalid streamed calls")
-                    message["tool_calls"].extend(part["tool_calls"])
-                    if first is None: first=now-started
-                if now-last_event>=0.25:
-                    self.events.emit(ttft=first,reasoning=message["thinking"][-4000:])
-                    last_event=now
-                if chunk.get("done") is True:
-                    final=chunk
-                    break
-        if final is None: raise RuntimeError("Incomplete inference stream")
-        elapsed=time.monotonic()-started
-        def rate(count,duration):
-            return round(count*1e9/duration,2) if isinstance(count,int) and isinstance(duration,int) and duration>0 else None
-        prompt=final.get("prompt_eval_count")
-        generated=final.get("eval_count")
-        self.events.emit(prompt_tokens=prompt,generated_tokens=generated,
-            context_usage=round((prompt+generated)/ctx,4) if isinstance(prompt,int) and isinstance(generated,int) else None,
-            ttft=first,reasoning=message["thinking"][-4000:],
-            generation_tok_s=rate(generated,final.get("eval_duration")),
-            inference_tok_s=rate(generated,final.get("total_duration")),
-            end_to_end_tok_s=round(generated/elapsed,2) if isinstance(generated,int) and elapsed>0 else None)
-        self.r.trace("inference_response",{"message":message,"metrics":{k:v for k,v in final.items() if k!="message"}})
-        return message
+        return self.q.qc("Q:infer",{"messages":messages,"tools":tools,"response_format":None if tools else SEMANTIC_SCHEMA})
+
     def fs(self,name,args):
         result=self.r.rpc("tools/call",{"name":name,"arguments":args})
         if result.get("isError"):
